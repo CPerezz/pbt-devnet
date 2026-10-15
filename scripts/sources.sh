@@ -31,7 +31,7 @@ pin() {
 }
 
 pin geth           https://github.com/CPerezz/go-ethereum.git \
-    "${PBT_GETH_REF:-46c2bab878ed36a46852ef99b4da0980dd9626d6}"           "${PBT_GETH_SRC:-}"           # pbt-online-convert (#62)
+    "${PBT_GETH_REF:-fbb4759ac03e7284bf9d5e6d3c6534eaaf5a2d70}"           "${PBT_GETH_SRC:-}"           # pbt-online-convert (#62)
 pin nethermind     https://github.com/NethermindEth/nethermind.git \
     "${PBT_NETHERMIND_REF:-323217bcba8038269064550e5a71cb009807bc6f}"     "${PBT_NETHERMIND_SRC:-}"     # pbt-state, with the anchor-import fix (#14260)
 pin erigon         https://github.com/erigontech/erigon.git \
