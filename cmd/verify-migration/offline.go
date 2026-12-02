@@ -181,10 +181,15 @@ func swapBoot(raw []byte) (string, bool) {
 	return text[i:], true
 }
 
-// besuRefusals are the migrator's own refusal and failure log lines.
+// besuRefusals are the migrator's own refusal and failure log lines: a rejected,
+// unloadable, failed (retried) or ignored snapshot, an unreadable file, an anchor
+// past the fork.
 var besuRefusals = []string{
 	"PBT snapshot rejected",
-	"PBT snapshot bootstrap failed",
+	"PBT snapshot cannot be loaded",
+	"PBT snapshot failed",
+	"PBT snapshot ignored",
+	"unreadable, migrator stopped",
 	"is past the PBT fork; migrator stopped",
 }
 

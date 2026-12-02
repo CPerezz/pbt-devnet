@@ -31,14 +31,14 @@ pin() {
 }
 
 pin geth           https://github.com/CPerezz/go-ethereum.git \
-    "${PBT_GETH_REF:-fbb4759ac03e7284bf9d5e6d3c6534eaaf5a2d70}"           "${PBT_GETH_SRC:-}"           # pbt-online-convert (#62)
+    "${PBT_GETH_REF:-fb9925472f8b68792dc9e24bad63b9ac74a4b248}"           "${PBT_GETH_SRC:-}"           # pbt
 pin nethermind     https://github.com/NethermindEth/nethermind.git \
-    "${PBT_NETHERMIND_REF:-323217bcba8038269064550e5a71cb009807bc6f}"     "${PBT_NETHERMIND_SRC:-}"     # pbt-state, with the anchor-import fix (#14260)
+    "${PBT_NETHERMIND_REF:-8dd2540614bacb178333c8bc0577429a9bda582d}"     "${PBT_NETHERMIND_SRC:-}"     # pbt-state
 pin erigon         https://github.com/erigontech/erigon.git \
-    "${PBT_ERIGON_REF:-7b675afb4bfe4cc40c1fc8128b85702106a58767}"         "${PBT_ERIGON_SRC:-}"         # binary-trie
+    "${PBT_ERIGON_REF:-644bcbb25ba23adb02cb6d49aef8ee6050a333e4}"         "${PBT_ERIGON_SRC:-}"         # binary-trie
 pin egg            https://github.com/CPerezz/ethereum-genesis-generator.git \
     "${PBT_EGG_REF:-b56f205b9fef22a3d0f590be0c5fdaf4aa576cac}"            "${PBT_EGG_SRC:-}"            # pbt-offset
 pin besu           https://github.com/matkt/besu.git \
-    "${PBT_BESU_REF:-39377a2659f63c3bb230a5f57b4ef6846348f876}"           "${PBT_BESU_ROOT:-}"          # main-pbt
+    "${PBT_BESU_REF:-668c7864275525e9ee9af7b7841d6c7477113909}"           "${PBT_BESU_ROOT:-}"          # main-pbt
 pin besu-stateless https://github.com/besu-eth/besu-stateless.git \
-    "${PBT_BESU_STATELESS_REF:-62b752345cce00d9119f37c37d56eb9566269578}" "${PBT_BESU_STATELESS:-}"     # feat/partitioned-binary-trie
+    "${PBT_BESU_STATELESS_REF:-e49e3008ef35a6127850b66d01ada4da46adff88}" "${PBT_BESU_STATELESS:-}"     # feat/partitioned-binary-trie
