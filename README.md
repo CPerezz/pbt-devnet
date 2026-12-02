@@ -93,9 +93,7 @@ exit code = number of failures. Logs, JSONL, manifest and `summary.md` land in `
 
 ```bash
 make migration-offline                                    # ~1.5 h, judged at the end
-OFFLINE_FAULT=corrupt-preimages make migration-offline    # negative lap: geth's import must fail, geth keeps following
-GETH_SWAP=convert make migration-offline                  # geth (3) self-converts instead of importing erigon's snapshot
-GETH_SWAP=convert OFFLINE_FAULT=corrupt-preimages make migration-offline  # same, negative: self-conversion must fail
+OFFLINE_FAULT=corrupt-preimages make migration-offline    # negative lap: geth's conversion must fail, geth keeps following
 ```
 
 `args/migration-offline.yaml` is `migration.yaml` (same network, load and chaos) with
@@ -106,49 +104,43 @@ the last pre-fork heal (+940 s, +120 s to converge) `cmd/migration-swap`, starte
 
 1. **exports** - participant 6 stops briefly (no stake lost) and `geth bintrie export` runs on a
    copy of its datadir; erigon (2) runs `snapshots export-pbt` live. Each artifact is anchored at
-   its producer's head, and its `pbtRoot` is checked against every client's shadow root there;
+   its producer's head A, and its `pbtRoot` is checked against every client's shadow root there;
 2. **swaps**, one at a time, each only once its anchor is finalized and canonical, finality is
    fresh, every other validator is up, no partition is applied and the chaos schedule leaves a gap
-   long enough: Nethermind (5) stops, gets participant 6's artifacts and restarts importing them
-   (`--Pbt.MigrationSnapshotPath`, its genesis-seeded PBT database wiped); then geth (3) restarts
-   with erigon's (`--pbt.import.*`, `--pbt.import.force` replacing its genesis-seeded tree) and
-   imports them in the background while it keeps following the chain; then besu (4) restarts with
-   participant 6's (`--Xpbt-snapshot-file`, `--Xpbt-preimages-file`,
-   `--Xpbt-snapshot-anchor-block-hash`): this profile starts it without
-   `--Xpbt-migration-from-genesis`, so it has no binary column until then. Each replays to the
-   head from its anchor before the next one starts; after a failed swap, the next waits only for
+   long enough. Each consumer stops, gets a producer's preimage file (never its snapshot) and
+   restarts converting its own state: geth (3) converts the state it persisted in the background
+   while it keeps following the chain (`--pbt.import.preimages`, `--pbt.import.anchor`,
+   `--pbt.import.force`, erigon's file); Nethermind (5) imports the flat state it persisted, at
+   startup, into its wiped PBT database (`--Pbt.MigrationPreimagesPath`, `--Pbt.MigrationAnchor`,
+   participant 6's file; it needs the hash-keyed `--FlatDb.Layout=Flat`, which the profile sets
+   from genesis); besu (4), started without `--Xpbt-migration-from-genesis` and so with
+   no binary column, converts its flat database at the latest finalized block
+   (`--Xpbt-migration-self-convert`, participant 6's file). Each converts at its own block
+   P >= A, with the keys of the preimage file plus those the access lists of A+1..P wrote, and
+   replays to the head before the next one starts; after a failed swap, the next waits only for
    that node's EL to be back at the head.
+
+A conversion reads a persisted state, so P >= A needs a state persisted past A. pathdb persists
+one only when its write buffer fills, which this devnet's traffic never does in a lap: geth's
+flags carry `--history.state=8`, which makes it persist whenever it trails the head by 128+8
+blocks, and its swap waits until node 1's head is 136 blocks past A. Nethermind persists its
+flat state in 32-block chunks that stay 128 blocks under its head, so its swap waits for 160.
 
 One light down at a time is 18% of the stake, so finality never stops for a swap. The
 wrappers in `images/geth`, `images/nethermind` and `images/besu`, layered over the client images,
-add the import flags from `pbt-swap/flags`, kept so a later restart reuses the import; without
-that file they are the plain entrypoint. A failed import is read from `debug_migrationProgress`
-(`importFailed`). Erigon has no importer for another client's artifacts and stays on the online
-path; participant 1 is never taken down. Evidence lands in `OUT/artifacts/` and
-`OUT/swaps.json`. The judge adds `artifact-produced`, `import-accepted` (for geth: one boot with
-the flags, RPC served before the import began, the producer's root, nothing logged at ERROR or
-CRIT, and the head kept within reach of node 1's while the monitor saw it importing),
+add the flags from `pbt-swap/flags`, kept so a later restart reuses the conversion; without
+that file they are the plain entrypoint. A failed conversion is read from
+`debug_migrationProgress` (`importFailed`). Erigon folds both commitments online and stays on
+that path; participant 1 is never taken down. Evidence lands in `OUT/artifacts/` and
+`OUT/swaps.json`. The judge adds `artifact-produced`, `import-accepted` (each consumer's own
+success line at a block P >= A and none of its refusal lines; for geth also one boot with the
+flags, nothing logged at ERROR or CRIT, and the head kept within reach of node 1's while the
+monitor saw it converting), `convert-shadow-agreement` (each consumer's shadow root agrees with
+every other client's at every monitor-sampled block >= its own P: EIP-8347 makes replay from A
+to P bit-identical to converting P, so there is no producer root to compare with),
 `swaps-serialized`, `replay-caught-up` and `offline-coverage` (inconclusive on the other
 profiles), and waives a swapping node's findings for its own downtime the way it waives a
 partition victim's.
-
-**`GETH_SWAP=convert`** swaps geth's step 2 from importing erigon's pair to converting its own
-persisted state: `cmd/migration-swap` writes geth's flags file without
-`--pbt.import.snapshot`, naming only erigon's preimage file and anchor hash
-(`--pbt.import.preimages`, `--pbt.import.anchor`, `--pbt.import.force`), and copies no
-snapshot in. geth converts the merkle state at its own persisted block P >= A in the
-background, with the keys of erigon's file plus those the access lists of A+1..P wrote, and
-logs `Conversion complete` (`anchor=<P>`, `hash=<P's hash>`, `binaryRoot=<root>`) instead of
-`Import complete`; the same one-restart, keep-following and `importFailed`-on-failure
-contract applies. The flags file also carries `--history.state=8`: pathdb persists a state
-only when its write buffer fills, which this devnet's traffic never does in a lap, and the
-bounded state history makes geth persist whenever it trails the head by 128+8 blocks, so P
-passes A about 136 blocks after A. Since P is
-geth's own block, not erigon's anchor A, there is no capture window to hit - the swap gate's
-existing finality/serialization timing is unchanged, but import-accepted no longer checks the
-binary root against the producer's: EIP-8347 l.203 makes replay from A to P bit-identical to
-converting P, so the devnet instead checks `convert-shadow-agreement` - geth (3)'s shadow root
-agrees with every other client's at every monitor-sampled block >= P.
 
 ## Watching it
 

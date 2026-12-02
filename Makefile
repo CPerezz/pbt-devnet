@@ -36,7 +36,7 @@ migration: ## Scenarios: EIP-8347 - two geth, erigon, besu and Nethermind switch
 migration-smoke: ## Scenarios: the short migration lap (~45 min)
 	$(MAKE) lap ARGS=args/migration-smoke.yaml
 
-migration-offline: ## Scenarios: the full lap plus the offline path - real snapshot+preimage export, serial import swaps (~1.5 h)
+migration-offline: ## Scenarios: the full lap plus the offline path - real snapshot+preimage export, serial self-conversion swaps (~1.5 h)
 	$(MAKE) lap ARGS=args/migration-offline.yaml
 
 up: check build ## Scenarios: start ARGS as a plain network and follow its monitor (no lap driver)

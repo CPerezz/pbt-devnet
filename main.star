@@ -61,10 +61,10 @@ DEFAULT_MIGRATION = {
     "offline": {"enabled": False},
 }
 
-# Who can produce the EIP-8347 artifacts on a live chain, and who can import them
-# into a synced datadir (hive#1614's capability matrix, minus genesis-only paths).
+# Who can produce the EIP-8347 artifacts on a live chain, and who can convert its own synced
+# state with a producer's preimages (hive#1614's capability matrix, minus genesis-only paths).
 OFFLINE_PRODUCERS = {"geth-convert": "geth", "erigon-export": "erigon"}
-OFFLINE_IMPORTERS = ["geth", "nethermind", "besu"]
+OFFLINE_CONVERTERS = ["geth", "nethermind", "besu"]
 
 DEFAULT_HAMMER = {
     "enabled": True,
@@ -425,9 +425,9 @@ def _check_offline(cfg, els):
     importers = {}
     for c in off.get("consumers", []):
         n = c["node"]
-        if n < 1 or n > len(els) or els[n - 1].client_name not in OFFLINE_IMPORTERS:
+        if n < 1 or n > len(els) or els[n - 1].client_name not in OFFLINE_CONVERTERS:
             fail("pbt_migration.offline consumer {0} must be one of the {1} participants running {2}".format(
-                n, len(els), OFFLINE_IMPORTERS))
+                n, len(els), OFFLINE_CONVERTERS))
         if n == cfg["anchor_node"]:
             fail("pbt_migration.offline consumer {0} is the anchor, which is never taken down".format(n))
         if c.get("expected_seconds", 0) <= 0 or c.get("timeout_seconds", 0) <= 0:

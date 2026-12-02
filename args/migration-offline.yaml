@@ -1,8 +1,9 @@
-# Offline EIP-8347 migration lap: migration.yaml's network, load and chaos, plus the offline
-# path end to end. A disposable non-validating geth (participant 6) and erigon (2) export a PBT
-# snapshot and preimage file at their head; once that block has finalized, Nethermind (5), geth (3)
-# and besu (4) each stop, import another client's artifacts, restart and replay to the head, one
-# at a time and in a chaos-free gap, before binaryTrieTime. `make migration-offline`.
+# Offline EIP-8347 migration lap: migration.yaml's network, load and chaos, plus self-migration
+# from exported preimages, end to end. A disposable non-validating geth (participant 6) and
+# erigon (2) export a PBT snapshot and preimage file at their head; once that block has
+# finalized, Nethermind (5), geth (3) and besu (4) each stop, restart converting their own state
+# with one producer's preimage file (no snapshot), and replay to the head, one at a time and in a
+# chaos-free gap, before binaryTrieTime. `make migration-offline`.
 # Non-pbt_* keys are ethereum-package schema.
 
 # Validator stake is rendered by main.star from pbt_migration.anchor_node: the bootnode
@@ -33,7 +34,7 @@ participants:
 
   # Participant 4 is besu: it starts on the merkle trie like the others and switches
   # at binaryTrieTime. With no --Xpbt-migration-from-genesis it builds no binary trie
-  # until its swap hands it the snapshot. No --data-storage-format: that fixes the format for the whole
+  # until its swap starts its self-conversion. No --data-storage-format: that fixes the format for the whole
   # datadir at startup, which is what makes a node unable to migrate. The threshold
   # is besu's reorg logging gate, default 6, above the depth of most heals here.
   - el_type: besu
@@ -47,13 +48,15 @@ participants:
   # before I*; PBT canonical from I* on, with the merkle side kept as a shadow until
   # the fork block finalizes (EIP-8347 wants both trees through the transition window),
   # and the PBT anchor bootstrapped from the MPT genesis allocation rather than an
-  # exported snapshot.
+  # exported snapshot. Its swap imports its own flat state, which Nethermind refuses
+  # unless the configured layout is the hash-keyed Flat: Auto would also pick FlatInTrie
+  # below 16 GB of memory.
   - el_type: nethermind
     el_image: nethermind-pbt:local
     cl_type: lighthouse
     cl_image: ethpandaops/lighthouse:glamsterdam-devnet-8
     checkpoint_sync_enabled: false
-    el_extra_params: ["--Pbt.Enabled=true", "--Pbt.MigrationGenesisBootstrap=true", "--Sync.FastSync=false"]
+    el_extra_params: ["--Pbt.Enabled=true", "--Pbt.MigrationGenesisBootstrap=true", "--Sync.FastSync=false", "--FlatDb.Layout=Flat"]
 
   # Participant 6 is the disposable exporter: geth with the preimage store, no validators,
   # so stopping it to convert costs no stake. Non-validating participants come last.
@@ -147,9 +150,11 @@ pbt_migration:
   fork_offset_seconds: 3000
   chaos_profile: composite
   post_op: deep-pair
-  # Driven by cmd/migration-swap. Consumers swap in list order. Budgets from a smoke enclave:
-  # geth went stop -> caught up in 9 s, Nethermind stop -> reachable in 18 s. The timeout is
-  # short enough that a first swap's failure still leaves the second room before the fork.
+  # Driven by cmd/migration-swap. Consumers swap in list order: geth first, whose conversion
+  # waits for node 1's head 136 blocks past its anchor, then Nethermind, 160. Budgets from a
+  # smoke enclave: geth went stop -> caught up in 9 s, Nethermind stop -> reachable in 18 s. The
+  # timeout is short enough that a first swap's failure still leaves the others room before
+  # the fork.
   offline:
     enabled: true
     export_after_seconds: 1080
@@ -158,10 +163,10 @@ pbt_migration:
       - {node: 6, kind: geth-convert, consumers: [5, 4]}
       - {node: 2, kind: erigon-export, consumers: [3]}
     consumers:
-      - {node: 5, expected_seconds: 120, timeout_seconds: 420}
       - {node: 3, expected_seconds: 120, timeout_seconds: 420}
-      # besu keeps its chain and starts its binary column from the snapshot on this restart.
+      - {node: 5, expected_seconds: 120, timeout_seconds: 420}
+      # besu keeps its chain and converts its flat database at the finalized block on this restart.
       - {node: 4, expected_seconds: 300, timeout_seconds: 900}
     online_only:
       - {node: 1, reason: "protected anchor: stays on the online path"}
-      - {node: 2, reason: "erigon has no cross-client importer"}
+      - {node: 2, reason: "erigon folds both commitments online and exports; it has no self-conversion swap"}

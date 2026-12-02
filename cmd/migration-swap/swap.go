@@ -74,8 +74,8 @@ func (r *runner) waitSwapGate(c migmon.OfflineConsumer, sw *migmon.SwapRecord, p
 			Gap:        chaosFree(r.dump, time.Unix(now, 0), gapHorizon),
 			PrevBehind: prevNode != 0 && r.elBehind(prevNode), PrevFailed: anyFailed,
 		}
-		if migmon.ClientType(r.nodes[c.Node].EL) == "geth" && r.gethSwap == "convert" {
-			st.MinHead = prod.Anchor + convertLead
+		if lead := selfConvertLead(migmon.ClientType(r.nodes[c.Node].EL)); lead > 0 {
+			st.MinHead = prod.Anchor + lead
 			st.Head, _ = r.elClients[1].HeadNumber(ctx)
 		}
 		v, reason := decideSwap(st)
@@ -123,25 +123,31 @@ func datadirFor(client string) string {
 	return ""
 }
 
-// gethFlags builds the import flags geth's wrapper reads from pbt-swap/flags: the import
-// mode names a producer's snapshot and preimages, both staged in datadir/pbt-swap/; the
-// convert mode (self-conversion: geth's own persisted state) drops the snapshot flag and
-// names only the producer's preimages. Either way --force replaces the tree geth seeded
-// from genesis, and the import/conversion runs in the background while geth keeps
-// following the chain.
+// selfConvertFlags builds the flags a consumer's wrapper reads from pbt-swap/flags. Every
+// consumer converts its own state: the producer's preimage file and anchor name the keys
+// of the state at the anchor, and the access lists of the blocks since name the keys
+// written after it. No consumer gets a snapshot.
 //
-// A conversion reads the state geth last persisted, which must be at or past the anchor.
-// pathdb persists only when its write buffer (256 MiB) fills, which this devnet's traffic
-// never does in a lap (geth logs layers=241 at head 241: still genesis). --history.state=8
-// makes it persist whenever it trails the head by 128+8 blocks.
-func gethFlags(datadir, anchorHash string, convert bool) string {
-	if convert {
-		return fmt.Sprintf("--pbt.import.preimages=%s/pbt-swap/preimages.bin\n--pbt.import.anchor=%s\n--pbt.import.force\n--history.state=8\n",
-			datadir, anchorHash)
+// geth converts in the background, at the block it last persisted, which must be at or
+// past the anchor: pathdb persists only when its write buffer (256 MiB) fills, which this
+// devnet's traffic never does in a lap (geth logs layers=241 at head 241: still genesis),
+// and --history.state=8 makes it persist whenever it trails the head by 128+8 blocks.
+// --pbt.import.force replaces the tree geth seeded from genesis. Nethermind imports the
+// flat state it persisted, at startup, into the PBT database the swap wiped. besu
+// converts its flat database at the latest finalized block, in the background.
+func selfConvertFlags(client, datadir string, prod *migmon.ProducerRecord) string {
+	preimages := datadir + "/pbt-swap/preimages.bin"
+	switch client {
+	case "geth":
+		return fmt.Sprintf("--pbt.import.preimages=%s\n--pbt.import.anchor=%s\n--pbt.import.force\n--history.state=8\n",
+			preimages, prod.AnchorHash)
+	case "nethermind":
+		return fmt.Sprintf("--Pbt.MigrationPreimagesPath=%s\n--Pbt.MigrationAnchor=%d\n", preimages, prod.Anchor)
+	case "besu":
+		return fmt.Sprintf("--Xpbt-migration-self-convert=true\n--Xpbt-preimages-file=%s\n--Xpbt-snapshot-anchor-block-hash=%s\n",
+			preimages, prod.AnchorHash)
 	}
-	return fmt.Sprintf(
-		"--pbt.import.snapshot=%s/pbt-swap/pbt-snapshot.bin\n--pbt.import.preimages=%s/pbt-swap/preimages.bin\n--pbt.import.anchor=%s\n--pbt.import.force\n",
-		datadir, datadir, anchorHash)
+	return ""
 }
 
 // swapBody stages the consumer's pbt-swap/ dir on the host, stops it, copies the dir in, restarts it, and polls to
@@ -179,45 +185,18 @@ func (r *runner) swapBody(c migmon.OfflineConsumer, sw *migmon.SwapRecord, prod 
 	defer os.RemoveAll(staging)
 
 	artDir := filepath.Join(r.out, "artifacts", fmt.Sprintf("node-%d", prod.Node))
-	// A converting geth reads its own state: only the producer's preimages go in.
-	convert := client == "geth" && r.gethSwap == "convert"
-	if !convert {
-		if err := copyFile(filepath.Join(artDir, "pbt-snapshot.bin"), filepath.Join(local, "pbt-snapshot.bin")); err != nil {
-			return fail(err.Error())
-		}
-	}
 	if err := copyFile(filepath.Join(artDir, "preimages.bin"), filepath.Join(local, "preimages.bin")); err != nil {
 		return fail(err.Error())
 	}
-	switch client {
-	case "geth":
-		// geth imports, or converts its own state, in the background while it keeps
-		// following the chain; force replaces the tree it seeded from genesis.
-		if convert {
-			r.ev.update(func() { sw.Mode = "convert" })
-		}
-		if err := os.WriteFile(filepath.Join(local, "flags"), []byte(gethFlags(datadir, prod.AnchorHash, convert)), 0o644); err != nil {
-			return fail(err.Error())
-		}
-	case "nethermind":
+	// Nethermind skips a self import into a PBT database that holds a state: the one it
+	// seeded from genesis goes first.
+	if client == "nethermind" {
 		if err := os.WriteFile(filepath.Join(local, "wipe"), nil, 0o644); err != nil {
 			return fail(err.Error())
 		}
-		flags := fmt.Sprintf(
-			"--Pbt.MigrationSnapshotPath=%s/pbt-swap/pbt-snapshot.bin\n--Pbt.MigrationPreimagesPath=%s/pbt-swap/preimages.bin\n--Pbt.MigrationAnchor=%d\n",
-			datadir, datadir, prod.Anchor)
-		if err := os.WriteFile(filepath.Join(local, "flags"), []byte(flags), 0o644); err != nil {
-			return fail(err.Error())
-		}
-	case "besu":
-		// run without --Xpbt-migration-from-genesis, besu has no binary column yet and
-		// starts it from the snapshot on this restart, keeping its chain
-		flags := fmt.Sprintf(
-			"--Xpbt-snapshot-file=%s/pbt-swap/pbt-snapshot.bin\n--Xpbt-preimages-file=%s/pbt-swap/preimages.bin\n--Xpbt-snapshot-anchor-block-hash=%s\n",
-			datadir, datadir, prod.AnchorHash)
-		if err := os.WriteFile(filepath.Join(local, "flags"), []byte(flags), 0o644); err != nil {
-			return fail(err.Error())
-		}
+	}
+	if err := os.WriteFile(filepath.Join(local, "flags"), []byte(selfConvertFlags(client, datadir, prod)), 0o644); err != nil {
+		return fail(err.Error())
 	}
 
 	if r.fault == "corrupt-preimages" && client == "geth" {

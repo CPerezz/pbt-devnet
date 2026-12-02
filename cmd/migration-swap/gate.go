@@ -168,8 +168,19 @@ func decideSwap(s swapState) (verdict, string) {
 	return proceed, ""
 }
 
-// convertLead is how far node 1's head must be past the anchor before a geth that converts
-// its own state swaps: geth persists no state of its last 128 blocks (pathdb's diff layers),
-// and --history.state=8 (gethFlags) makes it persist at most 8 blocks later. Swapping
-// earlier only stretches the swap window by the wait.
-const convertLead = 128 + 8
+// selfConvertLead is how far node 1's head must be past the anchor before a consumer swaps,
+// so the state it converts was persisted at or past the anchor. geth persists no state of its
+// last 128 blocks (pathdb's diff layers), and --history.state=8 (selfConvertFlags) makes it
+// persist at most 8 blocks later. Nethermind persists its flat state in 32-block chunks
+// (FlatDb.CompactSize) that stay 128 blocks (FlatDb.MinReorgDepth) under its head. besu
+// converts at the finalized block, which the gate already waits on. Swapping earlier only
+// stretches the swap window by the wait.
+func selfConvertLead(client string) uint64 {
+	switch client {
+	case "geth":
+		return 128 + 8
+	case "nethermind":
+		return 128 + 32
+	}
+	return 0
+}

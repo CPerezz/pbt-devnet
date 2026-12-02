@@ -1,10 +1,11 @@
 #!/bin/bash
-# Offline-migration hook for the pbt-devnet lap. Nethermind imports an EIP-8347
-# snapshot during its own startup, from Pbt.Migration* settings, and refuses a
-# PBT database seeded from another source. So cmd/migration-swap leaves:
+# Offline-migration hook for the pbt-devnet lap. Nethermind converts its own
+# persisted flat state into its PBT database during its own startup, from
+# Pbt.Migration* settings (a producer's preimages and anchor), and skips that
+# when the PBT database already holds a state. So cmd/migration-swap leaves:
 #   pbt-swap/wipe   one-shot: delete the native PBT database seeded at genesis
 #   pbt-swap/flags  one flag per line, replacing --Pbt.MigrationGenesisBootstrap;
-#                   kept, so every later restart reuses the same import
+#                   kept, so every later restart reuses the same conversion
 # Without either marker this is the image's own entrypoint.
 D=/data/nethermind/execution-data
 S=$D/pbt-swap

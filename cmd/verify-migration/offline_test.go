@@ -188,25 +188,11 @@ func TestCheckImportAccepted(t *testing.T) {
 		}
 		v := &verifier{
 			manifestPath: "x", artifactsDir: dir,
-			monitor: append([]migmon.Event{ev(migmon.EvHead, elName, 0)}, monitor...),
-			manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}, Swaps: []migmon.SwapRecord{swap},
-				Producers: []migmon.ProducerRecord{{Node: 6, PbtRoot: root}}},
+			monitor:  append([]migmon.Event{ev(migmon.EvHead, elName, 0)}, monitor...),
+			manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}, Swaps: []migmon.SwapRecord{swap}},
 		}
 		return v.checkImportAccepted(context.Background())
 	}
-	// gethBoot is a geth consumer's log from its swap boot: the wrapper's line, the
-	// node serving RPC, then the background import at the given anchor, plus extra.
-	gethBoot := func(anchor string, extra ...string) map[string]string {
-		lines := []string{
-			"INFO [10-14|11:59:00.000] Imported new potential chain segment     number=700",
-			"pbt-swap: starting with --pbt.import.anchor=0xab --pbt.import.force",
-			"INFO [10-14|12:00:00.000] HTTP server started                      endpoint=127.0.0.1:8545",
-			"INFO [10-14|12:00:01.000] Starting binary tree import in the background anchor=812",
-			"INFO [10-14|12:00:02.000] Import complete                          binaryRoot=" + root + " anchor=" + anchor,
-		}
-		return map[string]string{"docker.log": strings.Join(append(lines, extra...), "\n") + "\n"}
-	}
-	gethSwap := migmon.SwapRecord{Node: 3, Producer: 6, Anchor: 812, FinalizedAtStop: 812, StartAt: 100, EvidenceDir: "consumer-node-3"}
 	const tip, consumer = "el-1-geth-lighthouse", "el-3-geth-lighthouse"
 	at := func(kind, node string, tm int64, number uint64, phase string) migmon.Event {
 		e := ev(kind, node, tm)
@@ -214,8 +200,22 @@ func TestCheckImportAccepted(t *testing.T) {
 		return e
 	}
 
-	t.Run("geth: clean online import accepted", func(t *testing.T) {
-		r, evidence := run(t, consumer, gethSwap, gethBoot("812"),
+	// gethBoot is a geth consumer's log from its swap boot: fed only the producer's
+	// preimages and anchor, it converts its own state and logs "Conversion complete"
+	// naming its own block P, not the producer's anchor.
+	gethBoot := func(p string, extra ...string) map[string]string {
+		lines := []string{
+			"INFO [10-14|11:59:00.000] Imported new potential chain segment     number=700",
+			"pbt-swap: starting with --pbt.import.preimages=/data/geth/execution-data/pbt-swap/preimages.bin --pbt.import.anchor=0xab --pbt.import.force",
+			"INFO [10-14|12:00:00.000] HTTP server started                      endpoint=127.0.0.1:8545",
+			"INFO [10-14|12:00:02.000] Conversion complete                      anchor=" + p + " hash=0xcc binaryRoot=" + root,
+		}
+		return map[string]string{"docker.log": strings.Join(append(lines, extra...), "\n") + "\n"}
+	}
+	gethSwap := migmon.SwapRecord{Node: 3, Producer: 2, Anchor: 812, FinalizedAtStop: 812, StartAt: 100, EvidenceDir: "consumer-node-3"}
+
+	t.Run("geth: own block past the anchor, followed while converting: accepted", func(t *testing.T) {
+		r, evidence := run(t, consumer, gethSwap, gethBoot("950"),
 			at(migmon.EvHead, tip, 101, 900, ""),
 			at(migmon.EvProgress, consumer, 102, 0, migmon.PhaseImporting),
 			at(migmon.EvHead, consumer, 102, 895, ""), // still catching up after the restart
@@ -226,33 +226,13 @@ func TestCheckImportAccepted(t *testing.T) {
 		if r != verdictPass {
 			t.Fatalf("want pass, got %s: %s", r, evidence)
 		}
-		if !strings.Contains(evidence, "head 895 -> 901 in 3 samples") {
-			t.Fatalf("evidence %q missing the import window", evidence)
+		if !strings.Contains(evidence, "head 895 -> 901 in 3 samples") || !strings.Contains(evidence, "converted its own block 950 (anchor 812)") {
+			t.Fatalf("evidence %q missing the conversion window or its block", evidence)
 		}
 	})
 
-	// gethConvertBoot is a geth consumer's log from a convert-mode swap boot: fed only
-	// the producer's preimages and anchor, no snapshot, so it self-converts and logs
-	// "Conversion complete" naming its own anchor P, not the manifest's producer anchor.
-	gethConvertBoot := func(p string, extra ...string) map[string]string {
-		lines := []string{
-			"pbt-swap: starting with --pbt.import.preimages=/data/geth/execution-data/pbt-swap/preimages.bin --pbt.import.anchor=0xab --pbt.import.force",
-			"INFO [10-14|12:00:00.000] HTTP server started                      endpoint=127.0.0.1:8545",
-			"INFO [10-14|12:00:02.000] Conversion complete                      anchor=" + p + " hash=0xcc binaryRoot=" + root,
-		}
-		return map[string]string{"docker.log": strings.Join(append(lines, extra...), "\n") + "\n"}
-	}
-	convertSwap := migmon.SwapRecord{Node: 3, Producer: 6, Anchor: 812, FinalizedAtStop: 812, StartAt: 100, EvidenceDir: "consumer-node-3", Mode: "convert"}
-
-	t.Run("geth: convert mode, own anchor past the producer's: accepted, no producer-root check", func(t *testing.T) {
-		r, evidence := run(t, consumer, convertSwap, gethConvertBoot("950"))
-		if r != verdictPass {
-			t.Fatalf("want pass, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("geth: convert mode, head left by the restart while the beacon client is silent: accepted", func(t *testing.T) {
-		r, evidence := run(t, consumer, convertSwap, gethConvertBoot("950"),
+	t.Run("geth: head left by the restart while the beacon client is silent: accepted", func(t *testing.T) {
+		r, evidence := run(t, consumer, gethSwap, gethBoot("950"),
 			at(migmon.EvHead, tip, 101, 900, ""),
 			at(migmon.EvProgress, consumer, 102, 0, migmon.PhaseImporting),
 			at(migmon.EvHead, consumer, 102, 899, ""), // where the restart left it, within reach
@@ -266,47 +246,22 @@ func TestCheckImportAccepted(t *testing.T) {
 		}
 	})
 
-	t.Run("geth: convert mode, no Conversion complete line: fails", func(t *testing.T) {
-		r, evidence := run(t, consumer, convertSwap, map[string]string{"docker.log": "pbt-swap: starting with --pbt.import.force\n"})
-		if r != verdictFail || !strings.Contains(evidence, `no "Conversion complete`) {
-			t.Fatalf("want a missing-Conversion-complete fail, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("geth: convert mode, error logged: fails", func(t *testing.T) {
-		r, evidence := run(t, consumer, convertSwap, gethConvertBoot("950", "ERROR[10-14|12:00:03.000] Binary tree import failed err=boom"))
-		if r != verdictFail || !strings.Contains(evidence, "logged: ERROR[") {
-			t.Fatalf("want an ERROR-logged fail, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("geth: convert mode, restarted after the swap: fails", func(t *testing.T) {
-		r, evidence := run(t, consumer, convertSwap, gethConvertBoot("950", "pbt-swap: starting with --pbt.import.force"))
-		if r != verdictFail || !strings.Contains(evidence, "restarted after the swap") {
-			t.Fatalf("want a restart fail, got %s: %s", r, evidence)
-		}
-	})
-
 	for _, tc := range []struct {
 		name, want string
 		files      map[string]string
 		monitor    []migmon.Event
 	}{
-		{"anchor mismatch", "!= manifest anchor", gethBoot("999"), nil},
-		{"restarted after the swap", "restarted after the swap", gethBoot("812", "pbt-swap: starting with --pbt.import.force"), nil},
-		{"error logged", "logged: ERROR[", gethBoot("812", "ERROR[10-14|12:00:03.000] Binary tree import failed err=boom"), nil},
-		{"no import began", "no background import began", map[string]string{"docker.log": "pbt-swap: starting with --pbt.import.force\nINFO [10-14|12:00:00.000] HTTP server started\n"}, nil},
-		{"import began before RPC", "began before the node served RPC", map[string]string{"docker.log": "pbt-swap: starting\n" +
-			"INFO [10-14|12:00:01.000] Starting binary tree import in the background\n" +
-			"INFO [10-14|12:00:02.000] HTTP server started\n" +
-			"INFO [10-14|12:00:03.000] Import complete binaryRoot=" + root + " anchor=812\n"}, nil},
-		{"fell behind while importing", "behind node 1", gethBoot("812"), []migmon.Event{
+		{"no Conversion complete line", `no "Conversion complete`, map[string]string{"docker.log": "pbt-swap: starting with --pbt.import.force\n"}, nil},
+		{"converted before the anchor", "before the anchor 812", gethBoot("800"), nil},
+		{"restarted after the swap", "restarted after the swap", gethBoot("950", "pbt-swap: starting with --pbt.import.force"), nil},
+		{"error logged", "logged: ERROR[", gethBoot("950", "ERROR[10-14|12:00:03.000] Binary tree import failed err=boom"), nil},
+		{"fell behind while converting", "behind node 1", gethBoot("950"), []migmon.Event{
 			at(migmon.EvHead, tip, 101, 900, ""),
 			at(migmon.EvProgress, consumer, 102, 0, migmon.PhaseImporting),
 			at(migmon.EvHead, consumer, 102, 899, ""),
 			at(migmon.EvHead, consumer, 104, 900, ""), // following again
 			at(migmon.EvHead, tip, 108, 905, ""),
-			at(migmon.EvHead, consumer, 108, 900, ""), // caught up, then stalled while importing
+			at(migmon.EvHead, consumer, 108, 900, ""), // caught up, then stalled while converting
 			at(migmon.EvProgress, consumer, 110, 0, migmon.PhaseRunning)}},
 	} {
 		t.Run("geth: "+tc.name+": fails", func(t *testing.T) {
@@ -320,59 +275,35 @@ func TestCheckImportAccepted(t *testing.T) {
 		})
 	}
 
-	t.Run("geth: root mismatch: fails", func(t *testing.T) {
-		dir := t.TempDir()
-		for name, body := range gethBoot("812") {
-			writeFile(t, filepath.Join(dir, gethSwap.EvidenceDir, name), body)
-		}
-		v := &verifier{
-			manifestPath: "x", artifactsDir: dir,
-			monitor: []migmon.Event{ev(migmon.EvHead, consumer, 0)},
-			manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}, Swaps: []migmon.SwapRecord{gethSwap},
-				Producers: []migmon.ProducerRecord{{Node: 6, PbtRoot: "0x" + strings.Repeat("6", 64)}}},
-		}
-		if r, evidence := v.checkImportAccepted(context.Background()); r != verdictFail || !strings.Contains(evidence, "!= producer root") {
-			t.Fatalf("want a root-mismatch fail, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("besu: the swap boot's snapshot bootstrap is accepted", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 4, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-4"}
-		// besu's first boot built its column from genesis; only the swap boot is judged.
-		log := "INFO | PbtMigrator | PBT migrator bootstrapped at genesis 0x1a\n" +
-			"pbt-swap: starting with --Xpbt-snapshot-anchor-block-hash=0xab\n" +
-			"INFO | PbtMigrator | PBT migrator bootstrapped from snapshot at block 812 (leaves=9, codes=2, root=" + root + ")\n"
-		r, evidence := run(t, "el-4-besu-lighthouse", swap, map[string]string{"docker.log": log})
-		if r != verdictPass {
-			t.Fatalf("want pass, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("besu: a rejected snapshot fails", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 4, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-4"}
-		log := "pbt-swap: starting with --Xpbt-snapshot-anchor-block-hash=0xab\n" +
-			"ERROR | PbtMigrator | PBT snapshot rejected, migrator stopped: pbtRoot mismatch\n"
-		r, evidence := run(t, "el-4-besu-lighthouse", swap, map[string]string{"docker.log": log})
-		if r != verdictFail {
-			t.Fatalf("want fail, got %s: %s", r, evidence)
-		}
-		if !strings.Contains(evidence, "refusal logged") || !strings.Contains(evidence, "no \"PBT migrator bootstrapped") {
-			t.Fatalf("evidence %q missing refusal or missing-success reason", evidence)
-		}
-	})
-
-	t.Run("besu: a bootstrap at another block than the anchor fails", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 4, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-4"}
-		log := "pbt-swap: starting with --Xpbt-snapshot-anchor-block-hash=0xab\n" +
-			"INFO | PbtMigrator | PBT migrator bootstrapped from snapshot at block 700 (leaves=9, codes=2, root=" + root + ")\n"
-		r, evidence := run(t, "el-4-besu-lighthouse", swap, map[string]string{"docker.log": log})
-		if r != verdictFail {
-			t.Fatalf("want fail, got %s: %s", r, evidence)
-		}
-		if !strings.Contains(evidence, "!= manifest anchor") {
-			t.Fatalf("evidence %q missing anchor-mismatch reason", evidence)
-		}
-	})
+	besuSwap := migmon.SwapRecord{Node: 4, Producer: 6, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-4"}
+	const besu = "el-4-besu-lighthouse"
+	for _, tc := range []struct {
+		name, log, want string
+	}{
+		// besu's first boot had no binary column; only the swap boot is judged.
+		{"converted its finalized block: accepted", "INFO | PbtMigrator | PBT migrator stopped: no snapshot (--Xpbt-snapshot-file), no self-conversion\n" +
+			"pbt-swap: starting with --Xpbt-migration-self-convert=true --Xpbt-snapshot-anchor-block-hash=0xab\n" +
+			"INFO | PbtMigrator | PBT migrator bootstrapped from self-conversion at block 870 (leaves=9, codes=2, root=" + root + ")\n", ""},
+		{"rejected: fails", "pbt-swap: starting with --Xpbt-migration-self-convert=true\n" +
+			"ERROR | PbtMigrator | PBT self-conversion rejected, migrator stopped: root mismatch\n", "refusal logged"},
+		{"converted before the anchor: fails", "pbt-swap: starting with --Xpbt-migration-self-convert=true\n" +
+			"INFO | PbtMigrator | PBT migrator bootstrapped from self-conversion at block 700 (leaves=9, codes=2, root=" + root + ")\n", "before the anchor 812"},
+		{"a snapshot bootstrap is no self-conversion: fails", "pbt-swap: starting with --Xpbt-snapshot-file=x\n" +
+			"INFO | PbtMigrator | PBT migrator bootstrapped from snapshot at block 812 (leaves=9, codes=2, root=" + root + ")\n", `no "PBT migrator bootstrapped from self-conversion`},
+	} {
+		t.Run("besu: "+tc.name, func(t *testing.T) {
+			r, evidence := run(t, besu, besuSwap, map[string]string{"docker.log": tc.log})
+			if tc.want == "" {
+				if r != verdictPass {
+					t.Fatalf("want pass, got %s: %s", r, evidence)
+				}
+				return
+			}
+			if r != verdictFail || !strings.Contains(evidence, tc.want) {
+				t.Fatalf("want a fail naming %q, got %s: %s", tc.want, r, evidence)
+			}
+		})
+	}
 
 	t.Run("swap skipped: fails with its detail, no log reading", func(t *testing.T) {
 		// No files given: if the check tried to read a log anyway it would fail with
@@ -387,71 +318,58 @@ func TestCheckImportAccepted(t *testing.T) {
 		}
 	})
 
-	t.Run("nethermind: refusal line logged: fails", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 5, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-5"}
-		r, evidence := run(t, "el-5-nethermind-lighthouse", swap, map[string]string{"docker.log": "pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
-			"Migration anchor is not present in the trusted canonical chain\n"})
-		if r != verdictFail {
-			t.Fatalf("want fail, got %s: %s", r, evidence)
-		}
-		if !strings.Contains(evidence, "refusal logged") {
-			t.Fatalf("evidence %q missing refusal reason", evidence)
-		}
-	})
-
-	t.Run("nethermind: no boot marker: fails", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 5, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-5"}
-		r, evidence := run(t, "el-5-nethermind-lighthouse", swap, map[string]string{"docker.log": "EIP-8347 migration: flat state at StateId { BlockNumber = 0, StateRoot = 0x1a }, PBT state at StateId { BlockNumber = 0, StateRoot = 0x1a }.\n"})
-		if r != verdictFail {
-			t.Fatalf("want fail, got %s: %s", r, evidence)
-		}
-		if !strings.Contains(evidence, "no swap boot to judge") {
-			t.Fatalf("evidence %q missing no-boot-marker reason", evidence)
-		}
-	})
-
-	t.Run("nethermind: the swap boot's coloured success line is judged, not the genesis boot's", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 5, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-5"}
-		// The shape a real lap leaves in docker.log: nethermind colours the line, and the
-		// container's first boot (seeded from genesis) logged its own success at block 0.
-		log := "EIP-8347 migration: flat state at StateId { BlockNumber = 0, StateRoot = 0x1a\x1b[97m }\x1b[0m, PBT state at StateId { BlockNumber = 0, StateRoot = 0x1a\x1b[97m }.\x1b[0m\n" +
+	nethermindSwap := migmon.SwapRecord{Node: 5, Producer: 6, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-5"}
+	const nethermind = "el-5-nethermind-lighthouse"
+	// The container's first boot (seeded from genesis) logged its own success at block 0, in
+	// colour; the swap boot imports its persisted flat state at 870, past the anchor.
+	genesisBoot := "EIP-8347 migration: flat state at StateId { BlockNumber = 0, StateRoot = 0x1a\x1b[97m }\x1b[0m, PBT state at StateId { BlockNumber = 0, StateRoot = 0x1a\x1b[97m }.\x1b[0m\n"
+	selfImport := func(p string) string {
+		return "pbt-swap: starting with --Pbt.MigrationPreimagesPath=/data/nethermind/execution-data/pbt-swap/preimages.bin --Pbt.MigrationAnchor=812\n" +
+			"Importing PBT state at the flat state StateId { BlockNumber = " + p + ", StateRoot = 0xaaa } through the preimages of 812 (0xab).\n" +
+			"Imported the PBT state at " + p + " (0xcd) with root " + root + ": 1,355 accounts and 15,402 slots in 00:00:01.\n" +
+			"EIP-8347 migration: flat state at StateId { BlockNumber = " + p + ", StateRoot = 0xaaa\x1b[97m }\x1b[0m, PBT state at StateId { BlockNumber = " + p + ", StateRoot = " + root + "\x1b[97m }.\x1b[0m\n"
+	}
+	for _, tc := range []struct {
+		name, log, want string
+	}{
+		{"the swap boot's self import is judged, not the genesis boot's: accepted", genesisBoot + selfImport("870"), ""},
+		// A plain restart after the swap boots again and reuses the PBT database: the first
+		// marker keeps the swap boot's own success lines.
+		{"a later reuse boot still passes", genesisBoot + selfImport("870") +
 			"pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
-			"EIP-8347 migration: flat state at StateId { BlockNumber = 100, StateRoot = 0xaaa\x1b[97m }\x1b[0m, PBT state at StateId { BlockNumber = 812, StateRoot = " + root + "\x1b[97m }.\x1b[0m\n"
-		r, evidence := run(t, "el-5-nethermind-lighthouse", swap, map[string]string{"docker.log": log})
-		if r != verdictPass {
-			t.Fatalf("want pass, got %s: %s", r, evidence)
-		}
-	})
-
-	t.Run("nethermind: a later reuse boot (restart after the swap) still passes", func(t *testing.T) {
-		swap := migmon.SwapRecord{Node: 5, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-5"}
-		// A plain restart after the swap boots again, logs the wrapper's marker a second
-		// time, then reuses the already-imported PBT database instead of re-logging the
-		// migration success line: LastIndex would anchor on this second marker and see no
-		// success line at all. The first marker keeps the swap boot's own success line.
-		log := "EIP-8347 migration: flat state at StateId { BlockNumber = 0, StateRoot = 0x1a }, PBT state at StateId { BlockNumber = 0, StateRoot = 0x1a }.\n" +
-			"pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
-			"EIP-8347 migration: flat state at StateId { BlockNumber = 100, StateRoot = 0xaaa }, PBT state at StateId { BlockNumber = 812, StateRoot = " + root + " }.\n" +
-			"pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
-			"native PBT database was imported earlier; reusing it\n" +
-			"VerifyAlignment: head block 900\n"
-		r, evidence := run(t, "el-5-nethermind-lighthouse", swap, map[string]string{"docker.log": log})
-		if r != verdictPass {
-			t.Fatalf("want pass, got %s: %s", r, evidence)
-		}
-	})
+			"PBT state already populated; skipping the self import.\n", ""},
+		{"refusal logged: fails", "pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
+			"Migration anchor is not present in the trusted canonical chain\n", "refusal logged"},
+		{"imported before the anchor: fails", genesisBoot + selfImport("700"), "before the anchor 812"},
+		{"a success line without a self import: fails", genesisBoot + "pbt-swap: starting with --Pbt.MigrationAnchor=812\n" +
+			"EIP-8347 migration: flat state at StateId { BlockNumber = 870, StateRoot = 0xaaa }, PBT state at StateId { BlockNumber = 812, StateRoot = " + root + " }.\n", `no "Imported the PBT state at`},
+		{"no boot marker: fails", genesisBoot, "no swap boot to judge"},
+	} {
+		t.Run("nethermind: "+tc.name, func(t *testing.T) {
+			r, evidence := run(t, nethermind, nethermindSwap, map[string]string{"docker.log": tc.log})
+			if tc.want == "" {
+				if r != verdictPass {
+					t.Fatalf("want pass, got %s: %s", r, evidence)
+				}
+				return
+			}
+			if r != verdictFail || !strings.Contains(evidence, tc.want) {
+				t.Fatalf("want a fail naming %q, got %s: %s", tc.want, r, evidence)
+			}
+		})
+	}
 }
 
 // --- convert-shadow-agreement --------------------------------------------------
 
-func TestCheckGethConvertShadowFromP(t *testing.T) {
+func TestCheckConvertShadowFromP(t *testing.T) {
 	root := "0x" + strings.Repeat("5", 64)
 	const consumer, other = "el-3-geth-lighthouse", "el-5-nethermind-lighthouse"
-	gethConvertBoot := func(p string) map[string]string {
+	gethBoot := func(p string) map[string]string {
 		return map[string]string{"docker.log": "pbt-swap: starting with --pbt.import.force\n" +
 			"INFO [10-14|12:00:02.000] Conversion complete anchor=" + p + " hash=0xcc binaryRoot=" + root + "\n"}
 	}
-	swap := migmon.SwapRecord{Node: 3, Producer: 6, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-3", Mode: "convert"}
+	swap := migmon.SwapRecord{Node: 3, Producer: 2, Anchor: 812, FinalizedAtStop: 812, EvidenceDir: "consumer-node-3"}
 	sample := func(tm int64, number uint64, roots map[string]string) migmon.Event {
 		e := ev(migmon.EvSample, "", tm)
 		e.Number, e.Roots = number, roots
@@ -471,22 +389,22 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 			chaos:    chaos,
 			manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}, Swaps: []migmon.SwapRecord{swap}},
 		}
-		return v.checkGethConvertShadowFromP(context.Background())
+		return v.checkConvertShadowFromP(context.Background())
 	}
 	run := func(t *testing.T, files map[string]string, monitor ...migmon.Event) (verdict, string) {
 		t.Helper()
 		return runWithChaos(t, files, nil, monitor...)
 	}
 
-	t.Run("no convert-mode swap: inconclusive", func(t *testing.T) {
+	t.Run("no swap: inconclusive", func(t *testing.T) {
 		v := &verifier{manifestPath: "x", manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}}}
-		if r, _ := v.checkGethConvertShadowFromP(context.Background()); r != verdictInconclusive {
+		if r, _ := v.checkConvertShadowFromP(context.Background()); r != verdictInconclusive {
 			t.Fatalf("want inconclusive, got %s", r)
 		}
 	})
 
-	t.Run("agrees at every sampled block >= its own anchor P: pass", func(t *testing.T) {
-		r, evidence := run(t, gethConvertBoot("950"),
+	t.Run("agrees at every sampled block >= its own block P: pass", func(t *testing.T) {
+		r, evidence := run(t, gethBoot("950"),
 			sample(900, 940, map[string]string{consumer: "0xaa", other: "0xaa"}), // before P: not checked
 			sample(960, 960, map[string]string{consumer: root, other: root}),
 			sample(970, 980, map[string]string{consumer: root, other: root}))
@@ -499,7 +417,7 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 	})
 
 	t.Run("disagrees at a block >= P: fails", func(t *testing.T) {
-		r, evidence := run(t, gethConvertBoot("950"),
+		r, evidence := run(t, gethBoot("950"),
 			sample(960, 960, map[string]string{consumer: root, other: root}),
 			sample(970, 980, map[string]string{consumer: "0xbad", other: root}))
 		if r != verdictFail {
@@ -514,13 +432,13 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 	// answered for its own island's blocks; every later sample of them agreed.
 	t.Run("a split inside a chaos window is not judged; one outside still fails", func(t *testing.T) {
 		chaos := []migmon.Event{ev(migmon.EvIsolate, "node-5", 900), ev(migmon.EvHeal, "node-5", 1000)}
-		r, evidence := runWithChaos(t, gethConvertBoot("950"), chaos,
+		r, evidence := runWithChaos(t, gethBoot("950"), chaos,
 			sample(1001, 960, map[string]string{consumer: root, other: "0xisland"}),
 			sample(1060, 960, map[string]string{consumer: root, other: root}))
 		if r != verdictPass {
 			t.Fatalf("want pass, got %s: %s", r, evidence)
 		}
-		r, evidence = runWithChaos(t, gethConvertBoot("950"), chaos,
+		r, evidence = runWithChaos(t, gethBoot("950"), chaos,
 			sample(1060, 960, map[string]string{consumer: root, other: "0xbad"}))
 		if r != verdictFail || !strings.Contains(evidence, "0xbad") {
 			t.Fatalf("want a fail past the window's slop, got %s: %s", r, evidence)
@@ -528,16 +446,16 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 	})
 
 	t.Run("no sample at or after P: fails", func(t *testing.T) {
-		r, evidence := run(t, gethConvertBoot("950"),
+		r, evidence := run(t, gethBoot("950"),
 			sample(900, 940, map[string]string{consumer: "0xaa", other: "0xaa"}))
 		if r != verdictFail || !strings.Contains(evidence, "no monitor shadow sample") {
 			t.Fatalf("want a no-sample fail, got %s: %s", r, evidence)
 		}
 	})
 
-	t.Run("no Conversion complete line to read P from: fails", func(t *testing.T) {
+	t.Run("no success line to read P from: fails", func(t *testing.T) {
 		r, evidence := run(t, map[string]string{"docker.log": "pbt-swap: starting with --pbt.import.force\n"})
-		if r != verdictFail || !strings.Contains(evidence, "no \"Conversion complete\" line") {
+		if r != verdictFail || !strings.Contains(evidence, "no success line") {
 			t.Fatalf("want a missing-P fail, got %s: %s", r, evidence)
 		}
 	})
