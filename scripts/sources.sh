@@ -37,7 +37,7 @@ pin nethermind     https://github.com/NethermindEth/nethermind.git \
 pin erigon         https://github.com/erigontech/erigon.git \
     "${PBT_ERIGON_REF:-644bcbb25ba23adb02cb6d49aef8ee6050a333e4}"         "${PBT_ERIGON_SRC:-}"         # binary-trie
 pin egg            https://github.com/CPerezz/ethereum-genesis-generator.git \
-    "${PBT_EGG_REF:-b56f205b9fef22a3d0f590be0c5fdaf4aa576cac}"            "${PBT_EGG_SRC:-}"            # pbt-offset
+    "${PBT_EGG_REF:-8fbb3a806abd34fc3858afce97b91801445f09d0}"            "${PBT_EGG_SRC:-}"            # pbt-offset
 pin besu           https://github.com/matkt/besu.git \
     "${PBT_BESU_REF:-668c7864275525e9ee9af7b7841d6c7477113909}"           "${PBT_BESU_ROOT:-}"          # main-pbt
 pin besu-stateless https://github.com/besu-eth/besu-stateless.git \
