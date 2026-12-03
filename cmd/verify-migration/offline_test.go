@@ -420,7 +420,7 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 		return e
 	}
 
-	run := func(t *testing.T, files map[string]string, monitor ...migmon.Event) (verdict, string) {
+	runWithChaos := func(t *testing.T, files map[string]string, chaos []migmon.Event, monitor ...migmon.Event) (verdict, string) {
 		t.Helper()
 		dir := t.TempDir()
 		for name, body := range files {
@@ -430,9 +430,14 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 			manifestPath: "x", artifactsDir: dir,
 			els:      []el{{name: consumer, url: "http://el3"}, {name: other, url: "http://el5"}},
 			monitor:  monitor,
+			chaos:    chaos,
 			manifest: &lapManifest{Offline: &migmon.Offline{Enabled: true}, Swaps: []migmon.SwapRecord{swap}},
 		}
 		return v.checkGethConvertShadowFromP(context.Background())
+	}
+	run := func(t *testing.T, files map[string]string, monitor ...migmon.Event) (verdict, string) {
+		t.Helper()
+		return runWithChaos(t, files, nil, monitor...)
 	}
 
 	t.Run("no convert-mode swap: inconclusive", func(t *testing.T) {
@@ -464,6 +469,23 @@ func TestCheckGethConvertShadowFromP(t *testing.T) {
 		}
 		if !strings.Contains(evidence, "block 980") || !strings.Contains(evidence, "0xbad") {
 			t.Fatalf("evidence %q missing the mismatch", evidence)
+		}
+	})
+
+	// The convert lap of 2026-12-03: one second after the straddle heal, erigon still
+	// answered for its own island's blocks; every later sample of them agreed.
+	t.Run("a split inside a chaos window is not judged; one outside still fails", func(t *testing.T) {
+		chaos := []migmon.Event{ev(migmon.EvIsolate, "node-5", 900), ev(migmon.EvHeal, "node-5", 1000)}
+		r, evidence := runWithChaos(t, gethConvertBoot("950"), chaos,
+			sample(1001, 960, map[string]string{consumer: root, other: "0xisland"}),
+			sample(1060, 960, map[string]string{consumer: root, other: root}))
+		if r != verdictPass {
+			t.Fatalf("want pass, got %s: %s", r, evidence)
+		}
+		r, evidence = runWithChaos(t, gethConvertBoot("950"), chaos,
+			sample(1060, 960, map[string]string{consumer: root, other: "0xbad"}))
+		if r != verdictFail || !strings.Contains(evidence, "0xbad") {
+			t.Fatalf("want a fail past the window's slop, got %s: %s", r, evidence)
 		}
 	})
 

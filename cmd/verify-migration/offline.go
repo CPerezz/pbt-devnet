@@ -361,7 +361,9 @@ func gethOnlineConvert(text string, s migmon.SwapRecord) []string {
 // the manifest's producer anchor A - its shadow root agrees with every other reporting
 // node's at the same monitor-sampled block. This is the devnet's stand-in for "root =
 // producer's root": the self-converter is judged against its peers at its own anchor
-// instead (plan.md §9, "the devnet proof is shadow-root agreement from P on").
+// instead (plan.md §9, "the devnet proof is shadow-root agreement from P on"). A sample
+// taken inside a chaos window (± slop) is a split, not a mismatch, as for shadow-samples:
+// right after the straddle heal erigon still answered for its own island's blocks.
 func (v *verifier) checkGethConvertShadowFromP(ctx context.Context) (verdict, string) {
 	m, r, msg := v.requireOffline()
 	if m == nil {
@@ -377,6 +379,7 @@ func (v *verifier) checkGethConvertShadowFromP(ctx context.Context) (verdict, st
 		return verdictInconclusive, "no geth convert-mode swap recorded"
 	}
 
+	windows := v.chaosWindows()
 	var problems, notes []string
 	for _, s := range converters {
 		el, ok := v.elByIndex(s.Node)
@@ -411,7 +414,7 @@ func (v *verifier) checkGethConvertShadowFromP(ctx context.Context) (verdict, st
 		heights := map[uint64]bool{}
 		var mismatches []string
 		for _, ev := range v.monitor {
-			if ev.Kind != migmon.EvSample || ev.Number < p {
+			if ev.Kind != migmon.EvSample || ev.Number < p || duringChaos(windows, ev.Time) {
 				continue
 			}
 			mine, ok := ev.Roots[el.name]
@@ -446,6 +449,17 @@ func (v *verifier) checkGethConvertShadowFromP(ctx context.Context) (verdict, st
 		return verdictFail, strings.Join(problems, "; ")
 	}
 	return verdictPass, strings.Join(notes, "; ")
+}
+
+// duringChaos reports whether t falls inside any chaos window, give or take the 30 s slop
+// every window-aware check allows a heal to converge in.
+func duringChaos(windows []chaosWindow, t time.Time) bool {
+	for _, w := range windows {
+		if w.covers("", t, 30*time.Second) {
+			return true
+		}
+	}
+	return false
 }
 
 // followedThroughImport reads the monitor stream for the consumer's import
