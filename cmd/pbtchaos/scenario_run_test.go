@@ -1,8 +1,19 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // advance feeds n rounds where every client except the frozen ones gains a block.
@@ -165,5 +176,101 @@ func TestAMajorityClientWithOnePeerRefusesTheScenario(t *testing.T) {
 	}
 	if underPeered(map[string]int{"2": 3}, []int{1, 2}) {
 		t.Fatal("an unknown peer count is not a degraded mesh")
+	}
+}
+
+// fakeEth answers the two calls checkGone makes of a client: eth_getCode and
+// eth_getTransactionReceipt.
+type fakeEth struct {
+	code    map[common.Address][]byte
+	receipt map[common.Hash]*types.Receipt
+}
+
+func (f *fakeEth) GetCode(addr common.Address, block string) hexutil.Bytes { return f.code[addr] }
+
+// GetTransactionReceipt returns an interface so an unknown hash answers null.
+func (f *fakeEth) GetTransactionReceipt(h common.Hash) any {
+	if r, ok := f.receipt[h]; ok {
+		return r
+	}
+	return nil
+}
+
+func fakeEL(t *testing.T, name string, f *fakeEth) *el {
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("eth", f); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	return &el{name: name, c: ethclient.NewClient(rpc.DialInProc(srv))}
+}
+
+// A doomed transaction mined on the surviving branch at or below the anchor is the harness
+// leaking, not the tree keeping a dead branch's write (pbt-devnet#19). Mined above the anchor,
+// or not mined at all, the change surviving everywhere is still a finding; surviving on some
+// clients only is a disagreement whatever the receipts say.
+func TestCheckGoneCrossedPartition(t *testing.T) {
+	doomed := common.HexToAddress("0x59e50111")
+	tx := common.HexToHash("0xdfc3a277")
+	mined := func(n int64) map[common.Hash]*types.Receipt {
+		return map[common.Hash]*types.Receipt{tx: {
+			Status: types.ReceiptStatusSuccessful, TxHash: tx, BlockNumber: big.NewInt(n), Logs: []*types.Log{},
+		}}
+	}
+	for _, tc := range []struct {
+		name    string
+		codeOn  int // clients, of three, that still hold the doomed code at the anchor
+		receipt map[common.Hash]*types.Receipt
+		crossed bool
+		want    string
+	}{
+		{"mined below the anchor", 3, mined(235), true, "crossed the partition and was mined on the surviving branch at block 235"},
+		{"mined at the anchor", 3, mined(238), true, "at block 238"},
+		{"re-mined above the anchor", 3, mined(240), false, "every client gives the same wrong answer"},
+		{"never mined", 3, nil, false, "every client gives the same wrong answer"},
+		{"present on one client only", 1, mined(235), false, "clients DISAGREE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var els []*el
+			for i := range 3 {
+				f := &fakeEth{receipt: tc.receipt}
+				if i < tc.codeOn {
+					f.code = map[common.Address][]byte{doomed: {0x60, 0x00}}
+				}
+				els = append(els, fakeEL(t, fmt.Sprintf("el-%d", i+1), f))
+			}
+			r := &run{
+				minority: els[0], majority: els[1:], viaMin: &sender{sent: []common.Hash{tx}},
+				doomed: []common.Address{doomed}, at: big.NewInt(238),
+			}
+			_, err := (&chaos{}).checkGone(context.Background(), scenarios["code-sole"], r)
+			var crossed crossedError
+			if err == nil || errors.As(err, &crossed) != tc.crossed || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v; want crossed=%v and %q", err, tc.crossed, tc.want)
+			}
+		})
+	}
+}
+
+func TestPartitionSlotLeadsTheMinorityProposal(t *testing.T) {
+	owner := func(v uint64) int { return int(v/10) + 1 } // validators 0-9 are node 1, 10-19 node 2, ...
+	duties := []duty{{Slot: 100, ValidatorIndex: 5}, {Slot: 103, ValidatorIndex: 25}, {Slot: 104, ValidatorIndex: 12}, {Slot: 130, ValidatorIndex: 31}}
+	for _, tc := range []struct {
+		name string
+		node int
+		head uint64
+		want uint64
+		ok   bool
+	}{
+		{"cut minorityLead slots before the proposal", 2, 95, 100, true},
+		{"a proposal exactly minorityLead ahead is cut now", 3, 99, 99, true},
+		{"a proposal sooner than minorityLead is skipped", 1, 97, 0, false},
+		{"a far proposal waits at most minorityWaitCap", 4, 100, 116, true},
+		{"no proposal left in the duties", 2, 101, 0, false},
+	} {
+		got, ok := partitionSlot(duties, owner, tc.node, tc.head)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: got %d, %v; want %d, %v", tc.name, got, ok, tc.want, tc.ok)
+		}
 	}
 }

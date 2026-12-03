@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sort"
@@ -94,6 +95,50 @@ func (c *chaos) awaitDivergence(ctx context.Context, minority *el, majority []*e
 	}
 }
 
+// minorityLead is how many slots before its own proposal the minority is cut off: about one
+// for the chains to diverge and the doomed transactions to go out, the rest margin.
+const minorityLead = 4
+
+// minorityWaitCap bounds the wait for the minority's proposal, in slots, so a scenario stays
+// inside the time lap.sh gives it.
+const minorityWaitCap = 16
+
+// awaitMinoritySlot holds the partition back until the minority proposes minorityLead slots
+// after it goes in, waiting at most minorityWaitCap slots. A doomed transaction lands only in
+// a block the minority builds itself, and a node with a fifth of the stake can go the whole
+// receipt wait without proposing. Without a consensus client to read duties from, it does
+// not wait.
+func (c *chaos) awaitMinoritySlot(ctx context.Context, node int) {
+	if len(c.cls) == 0 {
+		return
+	}
+	head, duties, err := c.upcomingDuties(ctx)
+	if err != nil {
+		c.log.Warn("partitioning without waiting for the minority's slot", "err", err)
+		return
+	}
+	at, ok := partitionSlot(duties, c.participantFor, node, head)
+	if !ok || at <= head {
+		return
+	}
+	c.log.Info("waiting for the minority's proposal slot", "node", node, "partition_slot", at)
+	if err := c.waitUntilSlot(ctx, at); err != nil {
+		c.log.Warn("partitioning without waiting for the minority's slot", "err", err)
+	}
+}
+
+// partitionSlot returns the slot to partition at: minorityLead slots before node's first
+// proposal at or after head+minorityLead, and no later than head+minorityWaitCap. ok is false
+// when the duties hold no such proposal.
+func partitionSlot(duties []duty, owner func(uint64) int, node int, head uint64) (uint64, bool) {
+	for _, d := range duties {
+		if d.Slot >= head+minorityLead && owner(d.ValidatorIndex) == node {
+			return min(d.Slot-minorityLead, head+minorityWaitCap), true
+		}
+	}
+	return 0, false
+}
+
 // healQuietly clears disruptoor without letting a clear failure mask the reason the
 // scenario is being abandoned.
 func (c *chaos) healQuietly(ctx context.Context) {
@@ -123,6 +168,12 @@ func (c *chaos) checkGone(ctx context.Context, sc *scenario, r *run) (string, er
 		// implementations disagreeing, which is why this devnet exists.
 		kind := "clients DISAGREE"
 		if len(still) == len(r.all()) {
+			// A doomed transaction can still cross the partition, as gossip already in
+			// flight when the cut went in, and be mined on the surviving branch. Its change
+			// is then legitimately at the anchor on every client.
+			if h, n, ok := crossedBelow(ctx, r.majority[0], r.viaMin.sent, r.at); ok {
+				return "", crossedError{tx: h, block: n}
+			}
 			kind = "every client gives the same wrong answer"
 		}
 		return "", fmt.Errorf("%s: the reorged-out change is still present at block %s on %s",
@@ -139,6 +190,31 @@ func (c *chaos) checkGone(ctx context.Context, sc *scenario, r *run) (string, er
 		note += "; the shared blob still reads back on every client"
 	}
 	return note, nil
+}
+
+// crossedError is checkGone's answer when a doomed transaction was mined on the surviving
+// branch: the scenario measured the harness, not the clients.
+type crossedError struct {
+	tx    common.Hash
+	block uint64
+}
+
+func (e crossedError) Error() string {
+	return fmt.Sprintf("the doomed transaction %s crossed the partition and was mined on the "+
+		"surviving branch at block %d", short(e.tx), e.block)
+}
+
+// crossedBelow returns the first of hs that e holds a canonical receipt for at or below at.
+func crossedBelow(ctx context.Context, e *el, hs []common.Hash, at *big.Int) (common.Hash, uint64, bool) {
+	for _, h := range hs {
+		cctx, ccancel := elCtx(ctx)
+		rec, err := e.c.TransactionReceipt(cctx, h)
+		ccancel()
+		if err == nil && rec.BlockNumber != nil && rec.BlockNumber.Cmp(at) <= 0 {
+			return h, rec.BlockNumber.Uint64(), true
+		}
+	}
+	return common.Hash{}, 0, false
 }
 
 // awaitHeight waits for every client to have SOME block at n. A client that has just
@@ -326,6 +402,8 @@ func (c *chaos) runScenario(ctx context.Context, sc *scenario, depth uint64, min
 		}
 		c.log.Info("scenario setup on the surviving branch", "name", sc.name, "survivor", r.survivor.Hex())
 	}
+
+	c.awaitMinoritySlot(ctx, minorityNode)
 
 	if err := c.d.Partition("pbt-"+sc.name, majorityNodes, []int{minorityNode}); err != nil {
 		res.Outcome = "error"
@@ -522,6 +600,13 @@ func (c *chaos) runScenario(ctx context.Context, sc *scenario, depth uint64, min
 
 	note, err := c.checkGone(ctx, sc, r)
 
+	var crossed crossedError
+	if errors.As(err, &crossed) {
+		res.Outcome = "inconclusive"
+		res.Detail = err.Error()
+		c.log.Warn("doomed transaction crossed the partition", "name", sc.name, "detail", err)
+		return res
+	}
 	if err != nil {
 		res.Outcome = "FINDING"
 		res.Detail = err.Error()

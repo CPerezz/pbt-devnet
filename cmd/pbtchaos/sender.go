@@ -24,6 +24,7 @@ type sender struct {
 	addr    common.Address
 	chainID *big.Int
 	nonce   uint64
+	sent    []common.Hash // every transaction submitted, in order
 }
 
 func newSender(ctx context.Context, hexKey string, e *el) (*sender, error) {
@@ -148,7 +149,9 @@ func (s *sender) send(ctx context.Context, e *el, r txReq) (common.Hash, common.
 		return common.Hash{}, common.Address{}, fmt.Errorf("send to %s: %w", e.name, err)
 	}
 	s.nonce++
-	return tx.Hash(), created, nil
+	h := tx.Hash()
+	s.sent = append(s.sent, h)
+	return h, created, nil
 }
 
 // awaitAllOK confirms every transaction in hs succeeded. The sends went out

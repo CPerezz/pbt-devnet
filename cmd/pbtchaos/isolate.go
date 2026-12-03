@@ -163,20 +163,17 @@ func (c *chaos) participantFor(validatorIndex uint64) int {
 	return 0
 }
 
-// nextProposer returns the participant number that proposes a few slots from now, and
-// that slot. A few slots of lead time is needed because the isolation has to be in place
-// before the proposer starts building.
-func (c *chaos) nextProposer(ctx context.Context) (int, uint64, error) {
+// upcomingDuties returns the head slot and the proposer duties of its epoch and the next, in
+// slot order. Two epochs, so a head near the end of an epoch still sees what follows it.
+func (c *chaos) upcomingDuties(ctx context.Context) (uint64, []duty, error) {
 	b := c.cls[0]
 	head, err := b.headSlot(ctx)
 	if err != nil {
-		return 0, 0, fmt.Errorf("head slot: %w", err)
+		return 0, nil, fmt.Errorf("head slot: %w", err)
 	}
 	const slotsPerEpoch = 32
 	epoch := head / slotsPerEpoch
 
-	// Look at this epoch and the next, so a head near the end of an epoch still finds a
-	// target rather than skipping the attempt.
 	var duties []duty
 	for _, e := range []uint64{epoch, epoch + 1} {
 		d, err := b.duties(ctx, e)
@@ -186,9 +183,19 @@ func (c *chaos) nextProposer(ctx context.Context) (int, uint64, error) {
 		duties = append(duties, d...)
 	}
 	if len(duties) == 0 {
-		return 0, 0, fmt.Errorf("no proposer duties available")
+		return 0, nil, fmt.Errorf("no proposer duties available")
 	}
+	return head, duties, nil
+}
 
+// nextProposer returns the participant number that proposes a few slots from now, and
+// that slot. A few slots of lead time is needed because the isolation has to be in place
+// before the proposer starts building.
+func (c *chaos) nextProposer(ctx context.Context) (int, uint64, error) {
+	head, duties, err := c.upcomingDuties(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
 	for _, d := range duties {
 		if d.Slot < head+2 {
 			continue // too soon to get the isolation in place
